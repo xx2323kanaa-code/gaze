@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>Finger Gaze Stabilization Counter</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.14.0"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+
+<style>
+body{
+  margin:0;
+  background:#fff;
+  color:#000;
+  font-family:system-ui, sans-serif;
+}
+#title{
+  padding:6px;
+  font-weight:bold;
+}
+#countNow{
+  font-size:24px;
+  padding:6px;
+}
+#video{
+  width:100vw;
+  height:60vh;
+  object-fit:cover;
+  background:#000;
+  transform: scaleX(-1); /* フロントカメラ鏡像 */
+}
+#overlay{
+  position:absolute;
+  top:0; left:0;
+  width:100%;
+  height:60vh;
+  pointer-events:none;
+}
+#panel{
+  position:fixed;
+  bottom:0; left:0; right:0;
+  background:#f0f0f0;
+  border-top:1px solid #999;
+  padding:4px;
+}
+button{
+  margin:4px;
+  padding:6px;
+}
+#hud{
+  display:none;
+  font-size:12px;
+  max-height:160px;
+  overflow:auto;
+  white-space:pre;
+  border-top:1px dashed #999;
+  padding:4px;
+}
+</style>
+</head>
+
+<body>
+
+<div id="title">Finger Gaze Stabilization Counter</div>
+<div id="countNow">Now: 0</div>
+
+<div style="position:relative">
+  <video id="video" autoplay muted playsinline></video>
+  <canvas id="overlay"></canvas>
+</div>
+
+<div id="panel">
+  <button id="startBtn">📷 Start Camera</button>
+  <button onclick="setMode('VERTICAL')">UP / DOWN</button>
+  <button onclick="setMode('HORIZONTAL')">LEFT / RIGHT</button>
+  <button id="hudBtn">HUD</button>
+  <button onclick="exportCSV()">CSV</button>
+  <div id="hud"></div>
+</div>
+
+<script>
+/* ===== DOM ===== */
+const video = document.getElementById("video");
+const canvas = document.getElementById("overlay");
+const ctx = canvas.getContext("2d");
+const countNow = document.getElementById("countNow");
+const hud = document.getElementById("hud");
+
+/* ===== 状態 ===== */
+let model = null;
+let stream = null;
+let running = false;
+
+let currentMode = "HORIZONTAL"; // or VERTICAL
+let state = "CENTER";           // CENTER / MOVE / EDGE
+let stop = false;
+
+let lastX = null, lastY = null;
+let lastEventTime = 0;
+
+let totalCount = 0;
+let upDownCount = 0;
+let leftRightCount = 0;
+
+const today = new Date().toISOString().slice(0,10);
+const LOCK_MS = 800;
+
+/* ===== UI ===== */
+function setMode(m){
+  currentMode = m;
+}
+
+/* ===== HUD ===== */
+document.getElementById("hudBtn").onclick = ()=>{
+  hud.style.display = hud.style.display==="none" ? "block" : "none";
+};
+/* ===== Camera ===== */
+async function startCamera(){
+  stream = await navigator.mediaDevices.getUserMedia({
+    video:{ facingMode:"user" }
+  });
+  video.srcObject = stream;
+  await new Promise(r=>video.onloadedmetadata=r);
+  await video.play();
+
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+}
+
+function stopCamera(){
+  if(stream){
+    stream.getTracks().forEach(t=>t.stop());
+    stream=null;
+  }
+}
+
+/* ===== Start / Stop ===== */
+document.getElementById("startBtn").onclick = async ()=>{
+  if(!running){
+    if(!model) model = await cocoSsd.load();
+    await startCamera();
+    running = true;
+    totalCount = upDownCount = leftRightCount = 0;
+    countNow.textContent = "Now: 0";
+    detectLoop();
+    document.getElementById("startBtn").textContent="⏹ Stop";
+  }else{
+    running=false;
+    stopCamera();
+    document.getElementById("startBtn").textContent="📷 Start Camera";
+  }
+};
+
+/* ===== Detection Loop ===== */
+async function detectLoop(){
+  if(!running) return;
+
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+
+  const preds = await model.detect(video);
+  const finger = preds.find(p=>p.class==="person"); // 指は person 内の動きで代用
+
+  if(finger){
+    const cx = finger.bbox[0] + finger.bbox[2]/2;
+    const cy = finger.bbox[1] + finger.bbox[3]/2;
+
+    if(lastX!==null){
+      const dx = cx-lastX;
+      const dy = cy-lastY;
+
+      const now = performance.now();
+      stop = Math.abs(dx)+Math.abs(dy) < 2;
+
+      if(state==="CENTER" && !stop){
+        state="MOVE";
+      }
+
+      if(state==="MOVE" && stop){
+        state="EDGE";
+      }
+
+      if(state==="EDGE" && stop && (now-lastEventTime)>LOCK_MS){
+        totalCount++;
+        if(currentMode==="VERTICAL") upDownCount++;
+        if(currentMode==="HORIZONTAL") leftRightCount++;
+        countNow.textContent="Now: "+totalCount;
+        lastEventTime=now;
+        state="CENTER";
+      }
+
+      hud.textContent =
+        `dx:${dx.toFixed(1)} dy:${dy.toFixed(1)} stop:${stop} state:${state}`;
+    }
+
+    lastX=cx; lastY=cy;
+
+    /* ===== 枠描画 ===== */
+    ctx.strokeStyle="orange";
+    ctx.lineWidth=3;
+    if(currentMode==="HORIZONTAL"){
+      ctx.strokeRect(0, canvas.height*0.3, canvas.width, canvas.height*0.4);
+    }else{
+      ctx.strokeRect(canvas.width*0.4, 0, canvas.width*0.2, canvas.height);
+    }
+  }
+
+  requestAnimationFrame(detectLoop);
+}
+
+/* ===== CSV ===== */
+function exportCSV(){
+  const csv =
+`date,up_down_count,left_right_count,total_count
+${today},${upDownCount},${leftRightCount},${totalCount}`;
+  navigator.clipboard.writeText(csv);
+  alert("CSV copied");
+}
+</script>
+
+</body>
+</html>
